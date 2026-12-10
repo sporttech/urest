@@ -31,3 +31,8 @@ func (w *TransparentResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error
 func (w *TransparentResponseWriter) Success() bool {
 	return w.Status == 0 || (w.Status >= 200 && w.Status < 300)
 }
+
+// Unwrap makes response deadlines and flushing available through ResponseController.
+func (w *TransparentResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
