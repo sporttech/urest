@@ -1,7 +1,11 @@
 package stream
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"testing"
+	"time"
 )
 
 func TestSubscriptionClosesOnOverflow(t *testing.T) {
@@ -31,28 +35,41 @@ func TestSubscriptionClosesOnOverflow(t *testing.T) {
 }
 
 func TestSubscriptionPreservesMessageOrder(t *testing.T) {
-	sub := New(SSE, Options{QueueSize: 3, SSEChunkSize: 1})
+	sub := New(SSE, Options{QueueSize: 2, MaxQueueBytes: len("snapshotdiff"), SSEChunkSize: 1})
 	if !sub.TrySend([]byte("snapshot")) || !sub.TrySend([]byte("diff")) {
 		t.Fatal("snapshot and diff should each take one queue slot")
 	}
 	sub.Shutdown()
-	for _, want := range []string{"snapshot", "diff"} {
-		select {
-		case got := <-sub.queue:
-			if !sub.take(got) || got.shutdown || string(got.data) != want {
-				t.Fatalf("got %+v, want %q", got, want)
-			}
-		default:
-			t.Fatalf("missing %q", want)
-		}
+	deadline := sub.writeDeadline(sub.options.WriteTimeout)
+	sub.Shutdown()
+	if !sub.writeDeadline(sub.options.WriteTimeout).Equal(deadline) {
+		t.Fatal("repeated Shutdown extended the deadline")
 	}
-	select {
-	case got := <-sub.queue:
-		if !got.shutdown {
-			t.Fatal("terminal message did not follow all data")
-		}
-	default:
-		t.Fatal("missing terminal message")
+	if sub.TrySend([]byte("late update")) {
+		t.Fatal("message was accepted after Shutdown")
 	}
-	sub.Close()
+	defer sub.Close()
+	var got []string
+	sub.sendLoop(httptest.NewRequest(http.MethodGet, "/", nil), func(m message) error {
+		if m.shutdown {
+			got = append(got, "shutdown")
+		} else {
+			got = append(got, string(m.data))
+		}
+		return nil
+	}, func() error { return nil })
+	if want := []string{"snapshot", "diff", "shutdown"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestSubscriptionExpiredBeforeServing(t *testing.T) {
+	sub := New(SSE, Options{WriteTimeout: time.Nanosecond})
+	sub.TrySend([]byte("snapshot"))
+	sub.Shutdown()
+	response := httptest.NewRecorder()
+	sub.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("got status %d, want 503", response.Code)
+	}
 }

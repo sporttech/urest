@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -22,9 +23,6 @@ type chunk struct {
 
 func (s *Subscription) serveSSE(w http.ResponseWriter, r *http.Request) {
 	controller := http.NewResponseController(w)
-	deadline := func() error {
-		return controller.SetWriteDeadline(time.Now().Add(s.options.WriteTimeout))
-	}
 	if err := controller.SetWriteDeadline(time.Time{}); err != nil {
 		http.Error(w, "SSE requires write deadlines", http.StatusInternalServerError)
 		return
@@ -34,9 +32,6 @@ func (s *Subscription) serveSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	write := func(event, id string, data []byte) error {
-		if err := deadline(); err != nil {
-			return err
-		}
 		var frame bytes.Buffer
 		if event != "" {
 			fmt.Fprintf(&frame, "event: %s\n", event)
@@ -44,12 +39,24 @@ func (s *Subscription) serveSSE(w http.ResponseWriter, r *http.Request) {
 		if id != "" {
 			fmt.Fprintf(&frame, "id: %s\n", id)
 		}
+		if bytes.IndexByte(data, '\r') >= 0 {
+			// EventSource treats CRLF and bare CR as line endings.
+			data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+			data = bytes.ReplaceAll(data, []byte("\r"), []byte("\n"))
+		}
 		for _, line := range bytes.Split(data, []byte{'\n'}) {
 			frame.WriteString("data: ")
 			frame.Write(line)
 			frame.WriteByte('\n')
 		}
 		frame.WriteByte('\n')
+		deadline := s.writeDeadline(s.options.WriteTimeout)
+		if time.Until(deadline) <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		if err := controller.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
 		if _, err := w.Write(frame.Bytes()); err != nil {
 			return err
 		}
