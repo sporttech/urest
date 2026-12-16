@@ -15,17 +15,20 @@ const (
 )
 
 type Options struct {
-	QueueSize     int
-	MaxQueueBytes int
-	WriteTimeout  time.Duration // Base write timeout and total from Shutdown.
-	PingInterval  time.Duration
-	IdleTimeout   time.Duration
-	SSEChunkSize  int
-	CheckOrigin   func(*http.Request) bool
+	QueueSize        int
+	MaxQueueBytes    int
+	WriteTimeout     time.Duration // Base write timeout and total from Shutdown.
+	PingInterval     time.Duration
+	IdleTimeout      time.Duration
+	SSEChunkSize     int
+	AcceptGzip       bool // BASE64/GZIP: standalone payload or first array element
+	AcceptGzipBlocks bool // additionally decode compressed second array elements
+	CheckOrigin      func(*http.Request) bool
 }
 
 type message struct {
 	data     []byte
+	personal []byte
 	shutdown bool
 }
 
@@ -34,7 +37,7 @@ type message struct {
 type Subscription struct {
 	transport        Transport
 	options          Options
-	queue            chan []byte
+	queue            chan queued
 	done             chan struct{}
 	shutdownStarted  chan struct{}
 	mutex            sync.Mutex
@@ -60,7 +63,7 @@ func New(transport Transport, options Options) *Subscription {
 	}
 	return &Subscription{
 		transport: transport, options: options,
-		queue: make(chan []byte, options.QueueSize), done: make(chan struct{}),
+		queue: make(chan queued, options.QueueSize), done: make(chan struct{}),
 		shutdownStarted: make(chan struct{}),
 	}
 }
@@ -71,6 +74,21 @@ func (s *Subscription) Transport() Transport  { return s.transport }
 // TrySend never waits for space or a socket. Data must remain immutable.
 // Overflow aborts the subscription because following diffs depend on it.
 func (s *Subscription) TrySend(data []byte) bool {
+	return s.enqueue(queued{message: message{data: data}})
+}
+
+type queued struct {
+	message
+	pending  *pending
+	reserved int // uncompressed size, including JSON framing
+}
+
+func (s *Subscription) enqueue(q queued) bool {
+	q.reserved = q.size()
+	if q.pending != nil {
+		// Retain only the prepared representation once the worker finishes.
+		q.message = message{}
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	select {
@@ -81,10 +99,10 @@ func (s *Subscription) TrySend(data []byte) bool {
 	if !s.shutdownDeadline.IsZero() {
 		return false
 	}
-	if len(data) <= s.options.MaxQueueBytes-s.bytes {
+	if q.reserved <= s.options.MaxQueueBytes-s.bytes {
 		select {
-		case s.queue <- data:
-			s.bytes += len(data)
+		case s.queue <- q:
+			s.bytes += q.reserved
 			return true
 		default:
 		}
@@ -136,10 +154,10 @@ func (s *Subscription) Close() {
 	}
 }
 
-func (s *Subscription) take(data []byte) bool {
+func (s *Subscription) take(size int) bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.bytes -= len(data)
+	s.bytes -= size
 	select {
 	case <-s.done:
 		return false
@@ -177,20 +195,53 @@ func (s *Subscription) sendLoop(r *http.Request, send func(message) error, ping 
 			return
 		case <-r.Context().Done():
 			return
-		case data, ok := <-s.queue:
-			if !s.take(data) {
+		case q, ok := <-s.queue:
+			if q.pending != nil && !s.await(r, q.pending.ready, ticker.C, ping) {
+				return
+			}
+			if !s.take(q.reserved) {
 				return
 			}
 			if !ok {
 				send(message{shutdown: true})
 				return
 			}
-			if send(message{data: data}) != nil {
+			m := q.message
+			if q.pending != nil {
+				m = q.pending.result
+			}
+			if send(m) != nil {
 				return
 			}
 		case <-ticker.C:
 			if ping() != nil {
 				return
+			}
+		}
+	}
+}
+
+// Wait only on the writer side, respecting the original shutdown deadline
+// even when Shutdown starts while the head of the queue is still pending.
+func (s *Subscription) await(r *http.Request, ready <-chan struct{}, ticks <-chan time.Time, ping func() error) bool {
+	shutdown := s.shutdownStarted
+	var expired <-chan time.Time
+	for {
+		select {
+		case <-s.done:
+			return false
+		case <-r.Context().Done():
+			return false
+		case <-ready:
+			return true
+		case <-shutdown:
+			shutdown = nil
+			expired = time.After(time.Until(s.writeDeadline(0)))
+		case <-expired:
+			return false
+		case <-ticks:
+			if ping() != nil {
+				return false
 			}
 		}
 	}

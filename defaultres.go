@@ -81,8 +81,7 @@ func (d *DefaultResourceImpl) SetDataDelegate(del DataResource) {
 			return encoded, err
 		}
 
-		mayEncode := strings.Contains(r.RequestURI,"accept-b64-gzip=true")
-		if len(encoded) > 20 * 1024 && mayEncode {
+		if len(encoded) > 20*1024 && r.URL.Query().Get("accept-b64-gzip") == "true" {
 			var b bytes.Buffer
 			gz := gzip.NewWriter(&b)
 			if _, err = gz.Write([]byte(encoded)); err != nil {

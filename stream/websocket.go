@@ -84,8 +84,8 @@ func (s *Subscription) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	write := func(kind int, data []byte) error {
-		timeout := webSocketWriteTimeout(len(data), baseTimeout)
+	write := func(kind int, m message) error {
+		timeout := webSocketWriteTimeout(m.size(), baseTimeout)
 		deadline := s.writeDeadline(timeout)
 		if time.Until(deadline) <= 0 {
 			return os.ErrDeadlineExceeded
@@ -100,14 +100,26 @@ func (s *Subscription) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		if err := conn.SetWriteDeadline(deadline); err != nil {
 			return err
 		}
-		return conn.WriteMessage(kind, data)
+		if len(m.personal) == 0 {
+			return conn.WriteMessage(kind, m.data)
+		}
+		writer, err := conn.NextWriter(kind)
+		if err != nil {
+			return err
+		}
+		for _, part := range m.parts() {
+			if _, err := writer.Write(part); err != nil {
+				return err
+			}
+		}
+		return writer.Close()
 	}
 	s.sendLoop(r, func(m message) error {
 		if m.shutdown {
-			if err := write(websocket.TextMessage, []byte(`{"event":"shutdown"}`)); err != nil {
+			if err := write(websocket.TextMessage, message{data: []byte(`{"event":"shutdown"}`)}); err != nil {
 				return err
 			}
-			if err := write(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")); err != nil {
+			if err := write(websocket.CloseMessage, message{data: websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")}); err != nil {
 				return err
 			}
 			// The reader signals done when the peer replies with a Close frame.
@@ -118,6 +130,6 @@ func (s *Subscription) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		}
-		return write(websocket.TextMessage, m.data)
-	}, func() error { return write(websocket.PingMessage, nil) })
+		return write(websocket.TextMessage, m)
+	}, func() error { return write(websocket.PingMessage, message{}) })
 }
