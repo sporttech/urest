@@ -137,8 +137,7 @@ func TestPendingHeadOrder(t *testing.T) {
 		select {
 		case <-head.ready:
 		default:
-			head.result = message{data: []byte("first")}
-			close(head.ready)
+			(task{sub: s, slot: head}).finish(message{data: []byte("first")})
 		}
 		return nil
 	})

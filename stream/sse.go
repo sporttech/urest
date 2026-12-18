@@ -39,7 +39,11 @@ func (s *Subscription) serveSSE(w http.ResponseWriter, r *http.Request) {
 		if err := controller.SetWriteDeadline(deadline); err != nil {
 			return err
 		}
-		if event == "heartbeat" {
+		if m.framed != nil {
+			if _, err := w.Write(m.framed); err != nil {
+				return err
+			}
+		} else if event == "heartbeat" {
 			if _, err := w.Write([]byte(": heartbeat\n\n")); err != nil {
 				return err
 			}

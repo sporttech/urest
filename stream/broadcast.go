@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Broadcast and Recipient carry immutable compact JSON, never model pointers.
@@ -46,14 +47,19 @@ type Broadcaster struct {
 	// Set once before first use. Nil selects DefaultCompression.
 	Compression *Compression
 	workers     atomic.Int32
+	delivery    atomic.Pointer[Delivery]
+	rotation    atomic.Uint64
 }
 
 type pending struct {
-	ready  chan struct{}
-	result message
+	rawBytes int
+	ready    chan struct{}
+	result   message
 }
 
 type task struct {
+	sub          *Subscription
+	snapshot     bool
 	slot         *pending
 	raw          message
 	standalone   bool
@@ -80,8 +86,27 @@ func (m message) parts() [][]byte {
 
 // TryBroadcast reserves one FIFO entry per nonempty delivery. A false result
 // means at least one recipient rejected it; do not retry the whole broadcast.
+// Accepted async work can still overflow on completion; watch Subscription.Done.
 // Saturation bypasses compression without skipping or reordering messages.
 func (b *Broadcaster) TryBroadcast(group Broadcast) bool {
+	return b.broadcast(group, b.delivery.Load(), false)
+}
+
+// TryBroadcastImmediate bypasses tuning for initial snapshots.
+func (b *Broadcaster) TryBroadcastImmediate(group Broadcast) bool {
+	return b.broadcast(group, nil, true)
+}
+
+func (b *Broadcaster) broadcast(group Broadcast, d *Delivery, snapshot bool) bool {
+	var start time.Time
+	n := len(group.Recipients)
+	offset := 0
+	if d != nil {
+		start = time.Now()
+		if d.PaceMS > 0 && n > 1 {
+			offset = int(b.rotation.Add(1) % uint64(n))
+		}
+	}
 	cfg := DefaultCompression()
 	if b.Compression != nil {
 		cfg = *b.Compression
@@ -89,7 +114,7 @@ func (b *Broadcaster) TryBroadcast(group Broadcast) bool {
 	ok := true
 	var jobs []task
 	parallelism := 1
-	for _, r := range group.Recipients {
+	for i, r := range group.Recipients {
 		s := r.Subscription
 		raw := message{data: group.Common, personal: r.Personal}
 		standalone := r.Replace || len(raw.data) == 0
@@ -99,7 +124,10 @@ func (b *Broadcaster) TryBroadcast(group Broadcast) bool {
 		if raw.size() == 0 {
 			continue
 		}
-		q := queued{message: raw}
+		q := queued{snapshot: snapshot, message: raw, delivery: d, created: start}
+		if d != nil && d.PaceMS > 0 && n > 1 {
+			q.at = start.Add(time.Duration(d.PaceMS) * time.Millisecond * time.Duration((i+offset)%n) / time.Duration(n-1))
+		}
 		personal := s.options.AcceptGzipBlocks && len(raw.personal) >= cfg.MinBytes
 		if cfg.Enabled && s.options.AcceptGzip && (len(raw.data) >= cfg.MinBytes || personal) {
 			q.pending = &pending{ready: make(chan struct{})}
@@ -115,7 +143,7 @@ func (b *Broadcaster) TryBroadcast(group Broadcast) bool {
 			if jobs == nil {
 				jobs = make([]task, 0, len(group.Recipients))
 			}
-			jobs = append(jobs, task{slot: q.pending, raw: raw, standalone: standalone, gzipPersonal: personal})
+			jobs = append(jobs, task{sub: s, snapshot: snapshot, slot: q.pending, raw: raw, standalone: standalone, gzipPersonal: personal})
 		}
 	}
 	if len(jobs) == 0 {
@@ -131,7 +159,9 @@ func (b *Broadcaster) TryBroadcast(group Broadcast) bool {
 			b.workers.Add(-1)
 			if i == 0 {
 				for _, j := range jobs {
-					j.finish(j.raw)
+					if !j.finish(j.raw) {
+						ok = false
+					}
 				}
 			}
 			break
@@ -144,6 +174,7 @@ func (b *Broadcaster) TryBroadcast(group Broadcast) bool {
 					return
 				}
 				j := jobs[k]
+				jobs[k] = task{}
 				m := j.raw
 				if j.standalone {
 					m.data = cfg.encode(personalWriters, m.data)
@@ -163,9 +194,27 @@ func (b *Broadcaster) TryBroadcast(group Broadcast) bool {
 	return ok
 }
 
-func (j task) finish(m message) {
+func (j task) finish(m message) bool {
+	s := j.sub
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	defer close(j.slot.ready)
+	s.pendingBytes -= j.slot.rawBytes
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	// Charge exactly what the consumer will release, before publishing ready.
+	// A graceful shutdown still drains all previously accepted slots.
+	size := m.size()
+	if size > s.options.MaxQueueBytes-s.bytes {
+		s.rejectLocked(size, len(s.queue), j.snapshot, false)
+		return false
+	}
+	s.bytes += size
 	j.slot.result = m
-	close(j.slot.ready)
+	return true
 }
 
 // Shared payloads amortize a slower, denser encoding across clients.

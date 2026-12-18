@@ -14,9 +14,12 @@ const (
 	WebSocket
 )
 
+const DefaultMaxPendingBytes = 128 << 20
+
 type Options struct {
+	MaxPendingBytes  int // Raw bytes awaiting encoding per subscription.
 	QueueSize        int
-	MaxQueueBytes    int
+	MaxQueueBytes    int           // Sum of prepared payload sizes, including JSON framing.
 	WriteTimeout     time.Duration // Base write timeout and total from Shutdown.
 	PingInterval     time.Duration
 	IdleTimeout      time.Duration
@@ -30,6 +33,7 @@ type message struct {
 	data     []byte
 	personal []byte
 	shutdown bool
+	framed   []byte
 }
 
 // Subscription owns a single subscriber's queue. Queue the initial snapshot
@@ -42,6 +46,9 @@ type Subscription struct {
 	shutdownStarted  chan struct{}
 	mutex            sync.Mutex
 	bytes            int
+	pendingBytes     int
+	overflow         *QueueOverflow
+	snapshotReady    <-chan struct{}
 	shutdownDeadline time.Time
 }
 
@@ -51,6 +58,9 @@ func New(transport Transport, options Options) *Subscription {
 	}
 	if options.MaxQueueBytes <= 0 {
 		options.MaxQueueBytes = 32 << 20
+	}
+	if options.MaxPendingBytes <= 0 {
+		options.MaxPendingBytes = DefaultMaxPendingBytes
 	}
 	if options.WriteTimeout <= 0 {
 		options.WriteTimeout = 2 * time.Second
@@ -71,6 +81,26 @@ func New(transport Transport, options Options) *Subscription {
 func (s *Subscription) Done() <-chan struct{} { return s.done }
 func (s *Subscription) Transport() Transport  { return s.transport }
 
+// QueueOverflow records the first rejected enqueue. Byte counts include
+// encoded blocks, JSON framing and prepared lookahead, excluding transport headers.
+type QueueOverflow struct {
+	PendingLimit                             bool
+	PendingBytes, MaxPendingBytes            int
+	Snapshot                                 bool
+	MessageBytes, QueuedBytes, MaxQueueBytes int
+	QueuedMessages, QueueSize                int
+}
+
+// Overflow returns a copy of the cause of an overflow disconnect, if any.
+func (s *Subscription) Overflow() (QueueOverflow, bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.overflow == nil {
+		return QueueOverflow{}, false
+	}
+	return *s.overflow, true
+}
+
 // TrySend never waits for space or a socket. Data must remain immutable.
 // Overflow aborts the subscription because following diffs depend on it.
 func (s *Subscription) TrySend(data []byte) bool {
@@ -78,15 +108,16 @@ func (s *Subscription) TrySend(data []byte) bool {
 }
 
 type queued struct {
+	delivery    *Delivery
+	created, at time.Time
 	message
 	pending  *pending
-	reserved int // uncompressed size, including JSON framing
+	snapshot bool
 }
 
 func (s *Subscription) enqueue(q queued) bool {
-	q.reserved = q.size()
 	if q.pending != nil {
-		// Retain only the prepared representation once the worker finishes.
+		q.pending.rawBytes = q.size()
 		q.message = message{}
 	}
 	s.mutex.Lock()
@@ -99,16 +130,43 @@ func (s *Subscription) enqueue(q queued) bool {
 	if !s.shutdownDeadline.IsZero() {
 		return false
 	}
-	if q.reserved <= s.options.MaxQueueBytes-s.bytes {
+	size := q.size()
+	if q.pending != nil && q.pending.rawBytes > s.options.MaxPendingBytes-s.pendingBytes {
+		s.rejectLocked(q.pending.rawBytes, len(s.queue), q.snapshot, true)
+		return false
+	}
+	byteLimit := size > s.options.MaxQueueBytes-s.bytes
+	if !byteLimit {
 		select {
 		case s.queue <- q:
-			s.bytes += q.reserved
+			s.bytes += size
+			if q.pending != nil {
+				s.pendingBytes += q.pending.rawBytes
+				if q.snapshot {
+					s.snapshotReady = q.pending.ready
+				}
+			}
 			return true
 		default:
 		}
 	}
-	close(s.done)
+	// A failed nonblocking send observed a full channel, even if a reader
+	// has already removed an entry by the time we collect diagnostics.
+	depth := cap(s.queue)
+	if byteLimit {
+		depth = len(s.queue)
+	}
+	s.rejectLocked(size, depth, q.snapshot, false)
 	return false
+}
+
+func (s *Subscription) rejectLocked(size, depth int, snapshot, pendingLimit bool) {
+	s.overflow = &QueueOverflow{
+		PendingBytes: s.pendingBytes, MaxPendingBytes: s.options.MaxPendingBytes, PendingLimit: pendingLimit,
+		Snapshot: snapshot, MessageBytes: size, QueuedBytes: s.bytes, MaxQueueBytes: s.options.MaxQueueBytes,
+		QueuedMessages: depth, QueueSize: cap(s.queue),
+	}
+	close(s.done)
 }
 
 // Shutdown stops accepting messages and gives the serving goroutine one
@@ -169,6 +227,14 @@ func (s *Subscription) take(size int) bool {
 // ServeHTTP must be called once, from the HTTP request goroutine.
 func (s *Subscription) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer s.Close()
+	// Keep the handshake open until the initial payload has passed the byte
+	// check. The HTTP goroutine waits, never the producer or Hub.
+	s.mutex.Lock()
+	ready := s.snapshotReady
+	s.mutex.Unlock()
+	if ready != nil {
+		s.await(r, ready, nil, nil)
+	}
 	select {
 	case <-s.done:
 		http.Error(w, "Subscription queue exceeded", http.StatusServiceUnavailable)
@@ -189,34 +255,53 @@ func (s *Subscription) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Subscription) sendLoop(r *http.Request, send func(message) error, ping func() error) {
 	ticker := time.NewTicker(s.options.PingInterval)
 	defer ticker.Stop()
+	var carry *queued
 	for {
+		var q queued
+		if carry != nil {
+			q = *carry
+			carry = nil
+		} else {
+			select {
+			case <-s.done:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				if ping() != nil {
+					return
+				}
+				continue
+			case item, ok := <-s.queue:
+				if !ok {
+					if s.take(0) {
+						send(message{shutdown: true})
+					}
+					return
+				}
+				q = item
+			}
+		}
+		if q.pending != nil && !s.await(r, q.pending.ready, ticker.C, ping) {
+			return
+		}
+		m := q.message
+		if q.pending != nil {
+			m = q.pending.result
+		}
+		if !s.waitPace(r, q.at) || !s.take(m.size()) {
+			return
+		}
+		m, carry = s.gather(r, m, q)
 		select {
 		case <-s.done:
 			return
 		case <-r.Context().Done():
 			return
-		case q, ok := <-s.queue:
-			if q.pending != nil && !s.await(r, q.pending.ready, ticker.C, ping) {
-				return
-			}
-			if !s.take(q.reserved) {
-				return
-			}
-			if !ok {
-				send(message{shutdown: true})
-				return
-			}
-			m := q.message
-			if q.pending != nil {
-				m = q.pending.result
-			}
-			if send(m) != nil {
-				return
-			}
-		case <-ticker.C:
-			if ping() != nil {
-				return
-			}
+		default:
+		}
+		if s.shutdownExpired() || send(m) != nil {
+			return
 		}
 	}
 }
