@@ -38,6 +38,15 @@ type (
 		Delete(string, *http.Request) error
 	}
 
+	// CreatedBodyProvider is an optional Collection interface. After a successful
+	// Create, the collection can supply a representation of the new child for
+	// the 201 response. Return a nil body to send just the Location header.
+	// The collection decides what the caller may see. The handler never calls
+	// Read on the child automatically.
+	CreatedBodyProvider interface {
+		CreatedBody(urlPrefix string, child Resource, r *http.Request) (contentType string, body []byte)
+	}
+
 	Handler struct {
 		res    Resource
 		prefix string
@@ -154,8 +163,7 @@ func handle(res Resource, postAction *string, prefix string, w http.ResponseWrit
 				if ch, e := res.(Collection).Create(r); e != nil {
 					ReportError(w, e)
 				} else {
-					w.Header().Set("Location", RelativeURL(prefix, ch).String())
-					w.WriteHeader(http.StatusCreated)
+					writeCreated(res, ch, prefix, w, r)
 				}
 			} else {
 				if e := res.Replace(r); e != nil {
@@ -187,6 +195,22 @@ func handle(res Resource, postAction *string, prefix string, w http.ResponseWrit
 		} else {
 			w.WriteHeader(http.StatusNoContent)
 		}
+	}
+}
+
+func writeCreated(collection, child Resource, prefix string, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Location", RelativeURL(prefix, child).String())
+	var body []byte
+	if provider, ok := collection.(CreatedBodyProvider); ok {
+		var contentType string
+		contentType, body = provider.CreatedBody(prefix, child, r)
+		if len(body) > 0 && contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+	}
+	w.WriteHeader(http.StatusCreated)
+	if len(body) > 0 {
+		w.Write(body)
 	}
 }
 
